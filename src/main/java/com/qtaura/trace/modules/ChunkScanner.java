@@ -1,6 +1,9 @@
 package com.qtaura.trace.modules;
 
 import com.qtaura.trace.Trace;
+import com.qtaura.trace.candidate.CandidateManager;
+import com.qtaura.trace.candidate.CandidateRanker;
+import com.qtaura.trace.candidate.ClusterCandidateUpdate;
 import com.qtaura.trace.cluster.ChunkCoordinate;
 import com.qtaura.trace.cluster.ClusterDetector;
 import com.qtaura.trace.cluster.EvidenceCluster;
@@ -30,6 +33,7 @@ public class ChunkScanner extends Module {
     private final SettingGroup sgBlocks = settings.createGroup("Blocks");
     private final SettingGroup sgScoring = settings.createGroup("Scoring");
     private final SettingGroup sgCluster = settings.createGroup("Cluster");
+    private final SettingGroup sgCandidate = settings.createGroup("Candidate");
     private final SettingGroup sgDebug = settings.createGroup("Debug");
 
     private final List<BlockCategory> blockCategories;
@@ -47,12 +51,21 @@ public class ChunkScanner extends Module {
     private final Setting<Double> thresholdExtreme;
     private final Setting<ThreatLevel> reportMinimum;
 
+    private final Setting<ThreatLevel> candidateMinimumLevel;
+    private final Setting<Double> rankingScoreMultiplier;
+    private final Setting<Double> rankingDiversityPoints;
+    private final Setting<Double> rankingChunkPoints;
+    private final Setting<Double> rankingDistancePenalty;
+    private final Setting<Double> rankingCrossDimensionPenalty;
+    private final Setting<Integer> candidateDisplayLimit;
+
     private final Setting<Boolean> debugSuspicious;
     private final Setting<Boolean> debugClusters;
     private final Setting<Boolean> debugTiming;
+    private final Setting<Boolean> debugCandidates;
 
     public ChunkScanner() {
-        super(Trace.CATEGORY, "chunk-scanner", "Scans loaded chunks for suspicious player-placed blocks. Passes results through evidence scoring and spatial cluster detection.");
+        super(Trace.CATEGORY, "chunk-scanner", "Scans loaded chunks for suspicious player-placed blocks. Passes results through evidence scoring, spatial cluster detection, and candidate investigation tracking.");
 
         blockCategories = BlockCategories.getAll();
         for (BlockCategory cat : blockCategories) {
@@ -109,6 +122,55 @@ public class ChunkScanner extends Module {
             .build()
         );
 
+        candidateMinimumLevel = sgCandidate.add(new EnumSetting.Builder<ThreatLevel>()
+            .name("candidate-minimum-level")
+            .description("Minimum threat level to create an investigation candidate")
+            .defaultValue(ThreatLevel.MEDIUM)
+            .build()
+        );
+        rankingScoreMultiplier = sgCandidate.add(new DoubleSetting.Builder()
+            .name("ranking-score-multiplier")
+            .description("Evidence score multiplier in priority formula")
+            .defaultValue(1.0)
+            .range(0.0, 100.0)
+            .build()
+        );
+        rankingDiversityPoints = sgCandidate.add(new DoubleSetting.Builder()
+            .name("ranking-diversity-points")
+            .description("Priority points per evidence type")
+            .defaultValue(25.0)
+            .range(0.0, 500.0)
+            .build()
+        );
+        rankingChunkPoints = sgCandidate.add(new DoubleSetting.Builder()
+            .name("ranking-chunk-points")
+            .description("Priority points per evidence-bearing chunk")
+            .defaultValue(10.0)
+            .range(0.0, 500.0)
+            .build()
+        );
+        rankingDistancePenalty = sgCandidate.add(new DoubleSetting.Builder()
+            .name("ranking-distance-penalty")
+            .description("Priority penalty per 1000 blocks distance")
+            .defaultValue(5.0)
+            .range(0.0, 500.0)
+            .build()
+        );
+        rankingCrossDimensionPenalty = sgCandidate.add(new DoubleSetting.Builder()
+            .name("ranking-cross-dimension-penalty")
+            .description("Flat priority penalty for cross-dimension candidates")
+            .defaultValue(200.0)
+            .range(0.0, 10000.0)
+            .build()
+        );
+        candidateDisplayLimit = sgCandidate.add(new IntSetting.Builder()
+            .name("candidate-display-limit")
+            .description("Default max candidates shown in .trace candidates")
+            .defaultValue(10)
+            .range(1, 100)
+            .build()
+        );
+
         debugSuspicious = sgDebug.add(new BoolSetting.Builder()
             .name("debug-suspicious")
             .description("Print details for chunks containing suspicious blocks")
@@ -127,12 +189,19 @@ public class ChunkScanner extends Module {
             .defaultValue(false)
             .build()
         );
+        debugCandidates = sgDebug.add(new BoolSetting.Builder()
+            .name("debug-candidates")
+            .description("Print candidate creation, upgrade, merge, and state transition events")
+            .defaultValue(false)
+            .build()
+        );
     }
 
     @Override
     public void onActivate() {
         scannedChunks.clear();
         detector.reset();
+        Trace.CANDIDATE_MANAGER.reset();
     }
 
     private void rebuildActiveBlocks() {
@@ -144,6 +213,21 @@ public class ChunkScanner extends Module {
                 target.addAll(cat.blocks());
             }
         }
+    }
+
+    private void configureCandidateSystem() {
+        Trace.CANDIDATE_MANAGER.configure(
+            candidateMinimumLevel.get().ordinal(),
+            thresholdLow.get(), thresholdMedium.get(),
+            thresholdHigh.get(), thresholdExtreme.get()
+        );
+        Trace.CANDIDATE_RANKER.configure(
+            rankingScoreMultiplier.get(),
+            rankingDiversityPoints.get(),
+            rankingChunkPoints.get(),
+            rankingDistancePenalty.get(),
+            rankingCrossDimensionPenalty.get()
+        );
     }
 
     @EventHandler
@@ -163,6 +247,7 @@ public class ChunkScanner extends Module {
             thresholdLow.get(), thresholdMedium.get(),
             thresholdHigh.get(), thresholdExtreme.get()
         );
+        configureCandidateSystem();
 
         long start = debugTiming.get() ? System.nanoTime() : 0;
 
@@ -206,6 +291,41 @@ public class ChunkScanner extends Module {
             info("%s evidence cluster near %s — score: %.1f, %d chunks, %d evidence types".formatted(
                 result.newLevel().name(), c.centerBlockString(),
                 c.totalScore(), c.memberCount(), c.distinctTypes()));
+        }
+
+        if (result != null) {
+            CandidateManager manager = Trace.CANDIDATE_MANAGER;
+            ClusterCandidateUpdate candidateUpdate = manager.onClusterUpdated(result);
+
+            if (debugCandidates.get()) {
+                switch (candidateUpdate.action()) {
+                    case CREATED -> {
+                        var cand = candidateUpdate.candidate();
+                        info("Candidate #%d created — %s, score %.1f, X %d Z %d".formatted(
+                            cand.id(), candidateUpdate.currentLevel().name(),
+                            cand.evidenceScore(), cand.centerBlockX(), cand.centerBlockZ()));
+                    }
+                    case UPDATED -> {
+                        if (candidateUpdate.levelUpgraded()) {
+                            var cand = candidateUpdate.candidate();
+                            info("Candidate #%d upgraded %s → %s".formatted(
+                                cand.id(), candidateUpdate.previousLevel().name(), candidateUpdate.currentLevel().name()));
+                        }
+                    }
+                    case MERGED -> {
+                        var cand = candidateUpdate.candidate();
+                        String absorbed = candidateUpdate.absorbedCandidateIds().stream()
+                            .map(String::valueOf).reduce((a, b) -> a + ", #" + b)
+                            .map(s -> "#" + s).orElse("");
+                        info("Candidates %s and #%d merged — keeping #%d".formatted(
+                            absorbed, cand.id(), cand.id()));
+                        if (candidateUpdate.levelUpgraded()) {
+                            info("Candidate #%d upgraded %s → %s".formatted(
+                                cand.id(), candidateUpdate.previousLevel().name(), candidateUpdate.currentLevel().name()));
+                        }
+                    }
+                }
+            }
         }
     }
 

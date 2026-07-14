@@ -37,6 +37,7 @@ public class ClusterDetector {
         ThreatLevel oldLevel;
         boolean isNewCluster;
         int mergedCount;
+        List<EvidenceCluster> absorbedClusters = new ArrayList<>();
 
         if (nearby.isEmpty()) {
             target = new EvidenceCluster(coord, dimension, scored);
@@ -53,6 +54,7 @@ public class ClusterDetector {
             for (int i = 1; i < nearby.size(); i++) {
                 EvidenceCluster other = nearby.get(i);
                 if (other != target) {
+                    absorbedClusters.add(other);
                     target.absorb(other);
                     clusters.remove(other);
                 }
@@ -63,7 +65,7 @@ public class ClusterDetector {
 
         ThreatLevel newLevel = classify(target.totalScore());
 
-        return new ProcessResult(target, oldLevel, newLevel, isNewCluster, mergedCount);
+        return new ProcessResult(target, oldLevel, newLevel, isNewCluster, mergedCount, absorbedClusters);
     }
 
     private List<EvidenceCluster> findNearbyClusters(String dimension, ChunkCoordinate pos) {
