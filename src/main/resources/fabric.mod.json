@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "id": "addon-template",
+  "id": "trace",
   "version": "${version}",
-  "name": "Addon Template",
-  "description": "An addon template for Meteor Client addons.",
+  "name": "Trace",
+  "description": "A Meteor Client addon for base hunting.",
   "authors": [
-    "seasnail"
+    "qtaura"
   ],
   "contact": {
-    "sources": "https://github.com/MeteorDevelopment/meteor-addon-template"
+    "sources": "https://github.com/qtaura/trace-addon"
   },
-  "icon": "assets/template/icon.png",
+  "icon": "assets/trace/icon.png",
   "environment": "client",
   "entrypoints": {
     "meteor": [
-      "com.example.addon.AddonTemplate"
+      "com.qtaura.trace.Trace"
     ]
   },
   "mixins": [
-    "addon-template.mixins.json"
+    "trace.mixins.json"
   ],
   "custom": {
     "meteor-client:color": "225,25,25",
