@@ -27,6 +27,14 @@ dependencies {
 
     // Meteor
     modImplementation(libs.meteor.client)
+
+    // Testing
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.4")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 tasks {

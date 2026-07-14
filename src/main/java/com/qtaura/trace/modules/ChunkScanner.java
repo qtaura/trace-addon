@@ -1,209 +1,215 @@
 package com.qtaura.trace.modules;
 
 import com.qtaura.trace.Trace;
-import com.qtaura.trace.scanner.ScanResult;
+import com.qtaura.trace.cluster.ChunkCoordinate;
+import com.qtaura.trace.cluster.ClusterDetector;
+import com.qtaura.trace.cluster.EvidenceCluster;
+import com.qtaura.trace.cluster.ProcessResult;
+import com.qtaura.trace.cluster.ThreatLevel;
+import com.qtaura.trace.scanner.*;
 import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
-import meteordevelopment.meteorclient.settings.BoolSetting;
-import meteordevelopment.meteorclient.settings.IntSetting;
-import meteordevelopment.meteorclient.settings.Setting;
-import meteordevelopment.meteorclient.settings.SettingGroup;
+import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BlockEntity;
-import net.minecraft.registry.Registries;
 import net.minecraft.registry.RegistryKey;
-import net.minecraft.util.Identifier;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkSection;
 import net.minecraft.world.chunk.WorldChunk;
-
 import java.util.*;
 
 public class ChunkScanner extends Module {
     private record DimensionChunkKey(RegistryKey<World> dimension, int x, int z) {}
-
     private final Set<DimensionChunkKey> scannedChunks = new HashSet<>();
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgBlocks = settings.createGroup("Blocks");
-
-    private final Setting<Integer> minTotal = sgGeneral.add(new IntSetting.Builder()
-        .name("min-total")
-        .description("Minimum total suspicious blocks before printing a result")
-        .defaultValue(5)
-        .range(0, 1000)
-        .sliderRange(0, 100)
-        .build()
-    );
-
-    private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
-        .name("debug")
-        .description("Prints scan timing and chunk scan statistics")
-        .defaultValue(false)
-        .build()
-    );
-
-    private static class BlockCategory {
-        final String name;
-        final String description;
-        final boolean isBlockEntity;
-        final List<Block> blocks;
-        Setting<Boolean> toggle;
-
-        BlockCategory(String name, String description, boolean isBlockEntity, List<Block> blocks) {
-            this.name = name;
-            this.description = description;
-            this.isBlockEntity = isBlockEntity;
-            this.blocks = blocks;
-        }
-    }
+    private final SettingGroup sgScoring = settings.createGroup("Scoring");
+    private final SettingGroup sgCluster = settings.createGroup("Cluster");
+    private final SettingGroup sgDebug = settings.createGroup("Debug");
 
     private final List<BlockCategory> blockCategories;
+    private final Map<String, Setting<Boolean>> blockToggles = new LinkedHashMap<>();
     private final Set<Block> activeBlockEntityBlocks = new HashSet<>();
     private final Set<Block> activeNonBEBlocks = new HashSet<>();
 
-    public ChunkScanner() {
-        super(Trace.CATEGORY, "chunk-scanner", "Scans loaded chunks for suspicious player-placed blocks.");
+    private final EvidenceScorer scorer;
+    private final ClusterDetector detector = new ClusterDetector();
 
-        blockCategories = createBlockCategories();
+    private final Setting<Integer> clusterRadius;
+    private final Setting<Double> thresholdLow;
+    private final Setting<Double> thresholdMedium;
+    private final Setting<Double> thresholdHigh;
+    private final Setting<Double> thresholdExtreme;
+    private final Setting<ThreatLevel> reportMinimum;
+
+    private final Setting<Boolean> debugSuspicious;
+    private final Setting<Boolean> debugClusters;
+    private final Setting<Boolean> debugTiming;
+
+    public ChunkScanner() {
+        super(Trace.CATEGORY, "chunk-scanner", "Scans loaded chunks for suspicious player-placed blocks. Passes results through evidence scoring and spatial cluster detection.");
+
+        blockCategories = BlockCategories.getAll();
         for (BlockCategory cat : blockCategories) {
-            cat.toggle = sgBlocks.add(new BoolSetting.Builder()
-                .name(cat.name)
-                .description(cat.description)
+            blockToggles.put(cat.name(), sgBlocks.add(new BoolSetting.Builder()
+                .name(cat.name())
+                .description(cat.description())
                 .defaultValue(true)
                 .build()
-            );
+            ));
         }
-    }
 
-    private static List<BlockCategory> createBlockCategories() {
-        List<BlockCategory> list = new ArrayList<>();
+        scorer = new EvidenceScorer(sgScoring, blockCategories);
 
-        list.add(new BlockCategory("chests", "Chests and trapped chests", true,
-            List.of(Blocks.CHEST, Blocks.TRAPPED_CHEST)));
-        list.add(new BlockCategory("barrels", "Barrels", true,
-            List.of(Blocks.BARREL)));
-        list.add(new BlockCategory("furnaces", "Furnaces", true,
-            List.of(Blocks.FURNACE)));
-        list.add(new BlockCategory("blast-furnaces", "Blast furnaces", true,
-            List.of(Blocks.BLAST_FURNACE)));
-        list.add(new BlockCategory("smokers", "Smokers", true,
-            List.of(Blocks.SMOKER)));
-        list.add(new BlockCategory("ender-chests", "Ender chests", true,
-            List.of(Blocks.ENDER_CHEST)));
-        list.add(new BlockCategory("shulker-boxes", "Shulker boxes of any color", true,
-            List.of(Blocks.SHULKER_BOX, Blocks.WHITE_SHULKER_BOX, Blocks.ORANGE_SHULKER_BOX,
-                Blocks.MAGENTA_SHULKER_BOX, Blocks.LIGHT_BLUE_SHULKER_BOX, Blocks.YELLOW_SHULKER_BOX,
-                Blocks.LIME_SHULKER_BOX, Blocks.PINK_SHULKER_BOX, Blocks.GRAY_SHULKER_BOX,
-                Blocks.LIGHT_GRAY_SHULKER_BOX, Blocks.CYAN_SHULKER_BOX, Blocks.PURPLE_SHULKER_BOX,
-                Blocks.BLUE_SHULKER_BOX, Blocks.BROWN_SHULKER_BOX, Blocks.GREEN_SHULKER_BOX,
-                Blocks.RED_SHULKER_BOX, Blocks.BLACK_SHULKER_BOX)));
-        list.add(new BlockCategory("beacons", "Beacons", true,
-            List.of(Blocks.BEACON)));
-        list.add(new BlockCategory("hoppers", "Hoppers", true,
-            List.of(Blocks.HOPPER)));
-        list.add(new BlockCategory("dispensers", "Dispensers", true,
-            List.of(Blocks.DISPENSER)));
-        list.add(new BlockCategory("droppers", "Droppers", true,
-            List.of(Blocks.DROPPER)));
+        clusterRadius = sgCluster.add(new IntSetting.Builder()
+            .name("cluster-radius")
+            .description("Maximum Chebyshev chunk distance for grouping into one cluster")
+            .defaultValue(2)
+            .range(1, 10)
+            .sliderRange(1, 8)
+            .build()
+        );
+        thresholdLow = sgCluster.add(new DoubleSetting.Builder()
+            .name("threshold-low")
+            .description("Minimum combined cluster score for LOW classification")
+            .defaultValue(25)
+            .range(0, 10000)
+            .build()
+        );
+        thresholdMedium = sgCluster.add(new DoubleSetting.Builder()
+            .name("threshold-medium")
+            .description("Minimum combined cluster score for MEDIUM classification")
+            .defaultValue(100)
+            .range(0, 10000)
+            .build()
+        );
+        thresholdHigh = sgCluster.add(new DoubleSetting.Builder()
+            .name("threshold-high")
+            .description("Minimum combined cluster score for HIGH classification")
+            .defaultValue(500)
+            .range(0, 10000)
+            .build()
+        );
+        thresholdExtreme = sgCluster.add(new DoubleSetting.Builder()
+            .name("threshold-extreme")
+            .description("Minimum combined cluster score for EXTREME classification")
+            .defaultValue(1500)
+            .range(0, 10000)
+            .build()
+        );
+        reportMinimum = sgCluster.add(new EnumSetting.Builder<ThreatLevel>()
+            .name("report-minimum")
+            .description("Minimum cluster classification to produce a chat detection")
+            .defaultValue(ThreatLevel.MEDIUM)
+            .build()
+        );
 
-        list.add(new BlockCategory("crafting-tables", "Crafting tables", false,
-            List.of(Blocks.CRAFTING_TABLE)));
-        list.add(new BlockCategory("observers", "Observers", false,
-            List.of(Blocks.OBSERVER)));
-        list.add(new BlockCategory("pistons", "Pistons and sticky pistons", false,
-            List.of(Blocks.PISTON, Blocks.STICKY_PISTON)));
-        list.add(new BlockCategory("nether-portals", "Nether portal blocks", false,
-            List.of(Blocks.NETHER_PORTAL)));
-        list.add(new BlockCategory("glass", "Glass, stained glass, and tinted glass", false,
-            List.of(Blocks.GLASS, Blocks.TINTED_GLASS,
-                Blocks.WHITE_STAINED_GLASS, Blocks.ORANGE_STAINED_GLASS, Blocks.MAGENTA_STAINED_GLASS,
-                Blocks.LIGHT_BLUE_STAINED_GLASS, Blocks.YELLOW_STAINED_GLASS, Blocks.LIME_STAINED_GLASS,
-                Blocks.PINK_STAINED_GLASS, Blocks.GRAY_STAINED_GLASS, Blocks.LIGHT_GRAY_STAINED_GLASS,
-                Blocks.CYAN_STAINED_GLASS, Blocks.PURPLE_STAINED_GLASS, Blocks.BLUE_STAINED_GLASS,
-                Blocks.BROWN_STAINED_GLASS, Blocks.GREEN_STAINED_GLASS, Blocks.RED_STAINED_GLASS,
-                Blocks.BLACK_STAINED_GLASS)));
-        list.add(new BlockCategory("sea-lanterns", "Sea lanterns", false,
-            List.of(Blocks.SEA_LANTERN)));
-        list.add(new BlockCategory("concrete", "Concrete of any color", false,
-            List.of(Blocks.WHITE_CONCRETE, Blocks.ORANGE_CONCRETE, Blocks.MAGENTA_CONCRETE,
-                Blocks.LIGHT_BLUE_CONCRETE, Blocks.YELLOW_CONCRETE, Blocks.LIME_CONCRETE,
-                Blocks.PINK_CONCRETE, Blocks.GRAY_CONCRETE, Blocks.LIGHT_GRAY_CONCRETE,
-                Blocks.CYAN_CONCRETE, Blocks.PURPLE_CONCRETE, Blocks.BLUE_CONCRETE,
-                Blocks.BROWN_CONCRETE, Blocks.GREEN_CONCRETE, Blocks.RED_CONCRETE,
-                Blocks.BLACK_CONCRETE)));
-        list.add(new BlockCategory("glazed-terracotta", "Glazed terracotta of any color", false,
-            List.of(Blocks.WHITE_GLAZED_TERRACOTTA, Blocks.ORANGE_GLAZED_TERRACOTTA,
-                Blocks.MAGENTA_GLAZED_TERRACOTTA, Blocks.LIGHT_BLUE_GLAZED_TERRACOTTA,
-                Blocks.YELLOW_GLAZED_TERRACOTTA, Blocks.LIME_GLAZED_TERRACOTTA,
-                Blocks.PINK_GLAZED_TERRACOTTA, Blocks.GRAY_GLAZED_TERRACOTTA,
-                Blocks.LIGHT_GRAY_GLAZED_TERRACOTTA, Blocks.CYAN_GLAZED_TERRACOTTA,
-                Blocks.PURPLE_GLAZED_TERRACOTTA, Blocks.BLUE_GLAZED_TERRACOTTA,
-                Blocks.BROWN_GLAZED_TERRACOTTA, Blocks.GREEN_GLAZED_TERRACOTTA,
-                Blocks.RED_GLAZED_TERRACOTTA, Blocks.BLACK_GLAZED_TERRACOTTA)));
-        list.add(new BlockCategory("quartz-blocks", "Quartz blocks, pillars, bricks, and chiseled variants", false,
-            List.of(Blocks.QUARTZ_BLOCK, Blocks.QUARTZ_PILLAR, Blocks.QUARTZ_BRICKS,
-                Blocks.CHISELED_QUARTZ_BLOCK, Blocks.SMOOTH_QUARTZ)));
-
-        return list;
+        debugSuspicious = sgDebug.add(new BoolSetting.Builder()
+            .name("debug-suspicious")
+            .description("Print details for chunks containing suspicious blocks")
+            .defaultValue(false)
+            .build()
+        );
+        debugClusters = sgDebug.add(new BoolSetting.Builder()
+            .name("debug-clusters")
+            .description("Print cluster creation, update, and merge events")
+            .defaultValue(false)
+            .build()
+        );
+        debugTiming = sgDebug.add(new BoolSetting.Builder()
+            .name("debug-timing")
+            .description("Print per-chunk scan timing in milliseconds")
+            .defaultValue(false)
+            .build()
+        );
     }
 
     @Override
     public void onActivate() {
         scannedChunks.clear();
+        detector.reset();
     }
 
     private void rebuildActiveBlocks() {
         activeBlockEntityBlocks.clear();
         activeNonBEBlocks.clear();
         for (BlockCategory cat : blockCategories) {
-            if (cat.toggle.get()) {
-                Set<Block> target = cat.isBlockEntity ? activeBlockEntityBlocks : activeNonBEBlocks;
-                target.addAll(cat.blocks);
+            if (blockToggles.get(cat.name()).get()) {
+                Set<Block> target = cat.isBlockEntity() ? activeBlockEntityBlocks : activeNonBEBlocks;
+                target.addAll(cat.blocks());
             }
         }
-    }
-
-    private static String getBlockDisplayName(Block block) {
-        Identifier id = Registries.BLOCK.getId(block);
-        if (id == null) return "unknown";
-        String path = id.getPath();
-        return path.replace('_', ' ');
     }
 
     @EventHandler
     private void onChunkData(ChunkDataEvent event) {
         WorldChunk chunk = event.chunk();
         World world = chunk.getWorld();
+        RegistryKey<World> dim = world.getRegistryKey();
 
-        DimensionChunkKey key = new DimensionChunkKey(
-            world.getRegistryKey(), chunk.getPos().x, chunk.getPos().z
-        );
-
+        DimensionChunkKey key = new DimensionChunkKey(dim, chunk.getPos().x, chunk.getPos().z);
         if (!scannedChunks.add(key)) return;
 
         rebuildActiveBlocks();
+        scorer.rebuild();
 
-        long start = debug.get() ? System.nanoTime() : 0;
+        detector.configure(
+            clusterRadius.get(),
+            thresholdLow.get(), thresholdMedium.get(),
+            thresholdHigh.get(), thresholdExtreme.get()
+        );
 
-        ScanResult result = scanChunk(chunk);
+        long start = debugTiming.get() ? System.nanoTime() : 0;
 
-        if (debug.get()) {
-            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-            info("Scanned chunk [%d,%d] in %dms — %d suspicious blocks".formatted(
-                key.x(), key.z(), elapsedMs, result.total()));
+        ScanResult raw = scanChunk(chunk, dim);
+        ScoredScanResult scored = scorer.score(raw);
+        ChunkCoordinate coord = new ChunkCoordinate(raw.pos().x, raw.pos().z);
+        String dimId = dim.getValue().toString();
+
+        ProcessResult result = null;
+        if (!scored.activeCategories().isEmpty() && scored.finalScore() > 0) {
+            result = detector.process(coord, dimId, scored);
         }
 
-        if (result.total() >= minTotal.get()) {
-            info(result.toChatString());
+        if (debugTiming.get()) {
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            info("Scanned chunk [%d,%d] in %dms — raw: %d, score: %.1f".formatted(
+                raw.pos().x, raw.pos().z, elapsedMs, raw.total(), scored.finalScore()));
+        }
+
+        if (debugSuspicious.get() && raw.total() > 0) {
+            info("Suspicious chunk [%d,%d] — blocks: %d, score: %.1f, types: %d, block coords: X %d Z %d".formatted(
+                raw.pos().x, raw.pos().z, raw.total(), scored.finalScore(),
+                scored.distinctTypes(),
+                raw.pos().x * 16 + 8, raw.pos().z * 16 + 8));
+        }
+
+        if (debugClusters.get() && result != null) {
+            EvidenceCluster c = result.cluster();
+            if (result.isNewCluster()) {
+                info("New cluster created — chunk [%d,%d], score: %.1f, level: %s".formatted(
+                    raw.pos().x, raw.pos().z, scored.finalScore(), result.newLevel()));
+            } else if (result.mergedCount() > 0) {
+                info("Clusters merged — %d clusters merged at chunk [%d,%d], now %d chunks, score: %.1f".formatted(
+                    result.mergedCount() + 1, raw.pos().x, raw.pos().z,
+                    c.memberCount(), c.totalScore()));
+            }
+        }
+
+        if (result != null && result.isEscalation() && result.newLevel().ordinal() >= reportMinimum.get().ordinal()) {
+            EvidenceCluster c = result.cluster();
+            info("%s evidence cluster near %s — score: %.1f, %d chunks, %d evidence types".formatted(
+                result.newLevel().name(), c.centerBlockString(),
+                c.totalScore(), c.memberCount(), c.distinctTypes()));
         }
     }
 
-    private ScanResult scanChunk(WorldChunk chunk) {
+    private ScanResult scanChunk(WorldChunk chunk, RegistryKey<World> dimension) {
         Map<Block, Integer> counts = new LinkedHashMap<>();
         int total = 0;
 
@@ -235,20 +241,6 @@ public class ChunkScanner extends Module {
             }
         }
 
-        return new ScanResult(chunk.getPos(), buildDetailsString(counts), total);
-    }
-
-    private static String buildDetailsString(Map<Block, Integer> counts) {
-        if (counts.isEmpty()) return "none";
-
-        StringBuilder sb = new StringBuilder();
-        boolean first = true;
-        for (Map.Entry<Block, Integer> entry : counts.entrySet()) {
-            if (entry.getValue() <= 0) continue;
-            if (!first) sb.append(", ");
-            sb.append(getBlockDisplayName(entry.getKey())).append(": ").append(entry.getValue());
-            first = false;
-        }
-        return sb.toString();
+        return new ScanResult(chunk.getPos(), dimension, counts, total);
     }
 }
